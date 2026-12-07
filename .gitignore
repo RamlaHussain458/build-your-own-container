@@ -1,0 +1,3 @@
+rootfs/
+container
+alpine-minirootfs-*.tar.gz
