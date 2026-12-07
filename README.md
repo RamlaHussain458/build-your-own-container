@@ -1,12 +1,177 @@
-# Build Your Own Container
+# Build Your Own Container (in Go)
 
-A tiny container runtime in Go, built by following the InfoQ tutorial
-"Build Your Own Container Using Less than 100 Lines of Go".
+A tiny container runtime written in Go, built to understand what Docker actually does under the hood. It runs a command inside an isolated Linux environment using **namespaces** and **pivot_root**, with Alpine Linux as the container's filesystem.
 
-It uses Linux namespaces (UTS, PID, mount) and pivot_root to run a
-command inside an isolated Alpine Linux filesystem.
+> **Educational project.** This is not secure and must not be used in production.
 
-## Run it (Linux or WSL2)
-1. Download an Alpine minirootfs and extract it into ./rootfs
-2. go build -o container main.go
-3. sudo ./container run /bin/sh
+This project follows the tutorial **"Build Your Own Container Using Less than 100 Lines of Go"** by Julian Friedman (InfoQ, 2016), which is listed in the [build-your-own-x](https://github.com/codecrafters-io/build-your-own-x) collection. I extended it with fixes needed on modern Linux and a few extra isolation steps (see "What I added" below).
+
+For a full line-by-line explanation of the code, read [CODE_NOTES.md](CODE_NOTES.md).
+
+---
+
+## What it does
+
+Running one command starts a shell inside a sealed environment where:
+
+- the **hostname** is different from your real machine (UTS namespace)
+- the shell is **process number 1** and cannot see any host processes (PID namespace)
+- the **filesystem** is Alpine Linux, and the host's files are completely hidden (mount namespace + `pivot_root`)
+
+## Demo
+
+```text
+$ sudo ./container run /bin/sh
+/ # hostname
+mycontainer
+/ # cat /etc/os-release
+...
+PRETTY_NAME="Alpine Linux v3.25"
+...
+/ # ls /
+bin  dev  etc  home  lib  media  mnt  opt  proc  root  run  sbin  srv  sys  tmp  usr  var
+/ # ps
+PID   USER     TIME  COMMAND
+    1 root      0:00 /proc/self/exe child /bin/sh
+    7 root      0:00 /bin/sh
+   11 root      0:00 ps
+/ # exit
+```
+
+Only three processes exist inside the container, while the host has dozens.
+
+## How it works
+
+```text
+sudo ./container run /bin/sh
+        |
+        v
+  parent()   Re-executes this same program as "child",
+             but inside NEW namespaces (UTS, PID, mount).
+        |
+        v
+  child()    Now running as PID 1 inside those namespaces:
+             1. Make all mounts private (stop leaks to the host)
+             2. Bind-mount ./rootfs onto itself (pivot_root needs a mount point)
+             3. pivot_root: ./rootfs becomes "/", old root moves to /oldrootfs
+             4. Set the hostname
+             5. Mount /proc so tools like ps work
+             6. Detach and delete /oldrootfs (the host filesystem disappears)
+             7. Run the requested command (/bin/sh)
+```
+
+### Concepts used
+
+| Concept | Go flag / call | What it isolates |
+|---|---|---|
+| UTS namespace | `CLONE_NEWUTS` | Hostname and domain name |
+| PID namespace | `CLONE_NEWPID` | The list of process IDs (the container sees itself as PID 1) |
+| Mount namespace | `CLONE_NEWNS` | The mount table, so the container can have its own filesystem |
+| `pivot_root` | `syscall.PivotRoot` | Swaps the root filesystem for a new one |
+
+## What I added beyond the original tutorial
+
+- Remounting `/` as private so `pivot_root` works on modern systems (systemd shares mounts by default)
+- Setting a custom hostname inside the container
+- Mounting `/proc` so `ps` shows only the container's processes
+- Unmounting and removing the old root so the host filesystem cannot be reached
+- Basic usage check and clearer error messages
+
+## Requirements
+
+- Linux, or **Windows with WSL2** (Ubuntu). It will not run on plain Windows or macOS, because namespaces and `pivot_root` are Linux kernel features.
+- Go (installed with `sudo apt install golang-go`)
+- Root access (`sudo`), because creating namespaces needs administrator privileges
+- An Alpine Linux mini root filesystem
+
+## Setup
+
+```bash
+# 1. Clone the repo (inside your Linux home folder, NOT under /mnt/c)
+git clone git@github.com:RamlaHussain458/build-your-own-container.git
+cd build-your-own-container
+
+# 2. Download the Alpine "MINI ROOT FILESYSTEM" for your CPU type
+#    (check yours with: uname -m)
+#    Get the link from https://alpinelinux.org/downloads/
+wget <link-to-alpine-minirootfs-tar.gz>
+
+# 3. Extract it into a folder named rootfs
+mkdir rootfs
+sudo tar -xzf alpine-minirootfs-*.tar.gz -C rootfs
+
+# 4. Build
+go build -o container main.go
+```
+
+## Usage
+
+```bash
+sudo ./container run /bin/sh
+```
+
+Run it from the project folder, because the code looks for `./rootfs` relative to where you run it. Inside the container, try:
+
+```bash
+hostname                 # mycontainer
+cat /etc/os-release      # Alpine Linux
+ls /                     # Alpine's folders, not your host's
+ps                       # only a few processes, shell is PID 1
+exit                     # leave the container
+```
+
+You can run other programs too, for example `sudo ./container run /bin/echo hello`. Note that Alpine has `/bin/sh` but not `bash`.
+
+## Project structure
+
+```text
+build-your-own-container/
+├── main.go          The whole container runtime
+├── go.mod           Go module definition
+├── README.md        This file
+├── CODE_NOTES.md    Detailed walkthrough of the code and concepts
+└── .gitignore       Ignores rootfs/, the compiled binary and the Alpine download
+```
+
+## Limitations
+
+This is a learning project, so many things real container engines do are missing:
+
+- **No resource limits.** There are no cgroups, so a process can use all CPU and memory.
+- **Shared network.** There is no network namespace, so the container uses the host's network.
+- **Runs as root.** There is no user namespace, so root inside is root on the host.
+- **No security hardening.** No dropped capabilities, no seccomp filter.
+- **No images or layers.** The root filesystem is one plain folder, and changes made inside the container persist in `./rootfs`.
+
+## Troubleshooting
+
+| Problem | Likely cause and fix |
+|---|---|
+| `panic: ... invalid argument` at `PivotRoot` | Mounts were still shared. Make sure the `MS_PRIVATE` remount line runs before it. |
+| `operation not permitted` | You forgot `sudo`. |
+| `no such file or directory` for `rootfs` | Run the program from the folder that contains `rootfs`. |
+| `exec: "/bin/bash": no such file` | Alpine does not include bash. Use `/bin/sh`. |
+| `ps` shows nothing or errors | `/proc` was not mounted inside the container. |
+| `go: command not found` under `sudo` | Build without sudo (`go build ...`), and only use `sudo` to run `./container`. |
+
+## Roadmap
+
+- [x] UTS, PID and mount namespaces
+- [x] `pivot_root` into an Alpine root filesystem
+- [x] Custom hostname and `/proc`
+- [x] Hide the host filesystem
+- [ ] Memory and CPU limits with cgroups v2
+- [ ] Network namespace with a virtual ethernet pair
+- [ ] User namespace (map container root to an unprivileged host user)
+- [ ] Script to download and extract the rootfs automatically
+- [ ] Image layers with a copy-on-write filesystem
+
+## Credits and further reading
+
+- Julian Friedman, "Build Your Own Container Using Less than 100 Lines of Go", InfoQ (2016)
+- [build-your-own-x](https://github.com/codecrafters-io/build-your-own-x) by CodeCrafters
+- Linux man pages: `namespaces(7)`, `pivot_root(2)`, `mount(2)`, `cgroups(7)`
+
+## Author
+
+Ramla Hussain ([@RamlaHussain458](https://github.com/RamlaHussain458))
