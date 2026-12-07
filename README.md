@@ -6,8 +6,6 @@ A tiny container runtime written in Go, built to understand what Docker actually
 
 This project follows the tutorial **"Build Your Own Container Using Less than 100 Lines of Go"** by Julian Friedman (InfoQ, 2016), which is listed in the [build-your-own-x](https://github.com/codecrafters-io/build-your-own-x) collection. I extended it with fixes needed on modern Linux and a few extra isolation steps (see "What I added" below).
 
-For a full line-by-line explanation of the code, read [CODE_NOTES.md](CODE_NOTES.md).
-
 ---
 
 ## What it does
