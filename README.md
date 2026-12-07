@@ -20,6 +20,8 @@ Running one command starts a shell inside a sealed environment where:
 
 ## Demo
 
+![Container runtime demonstration](screenshots/container-demo.png)
+
 ```text
 $ sudo ./container run /bin/sh
 / # hostname
