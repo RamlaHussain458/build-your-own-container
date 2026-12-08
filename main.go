@@ -64,6 +64,7 @@ func child() {
 	must(os.Chdir("/"))
 	must(syscall.Sethostname([]byte("mycontainer")))
 	must(syscall.Mount("proc", "/proc", "proc", 0, ""))
+	setupDev()
 	must(syscall.Unmount("/oldrootfs", syscall.MNT_DETACH))
 	must(os.Remove("/oldrootfs"))
 
@@ -94,6 +95,32 @@ func cgroup() {
 
 	// Writing "0" means "the process doing the writing", so we join the cgroup
 	must(os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte("0"), 0700))
+}
+
+// setupDev mounts an in-memory filesystem on /dev and creates basic device files.
+func setupDev() {
+	must(syscall.Mount("tmpfs", "/dev", "tmpfs", syscall.MS_NOSUID|syscall.MS_STRICTATIME, "mode=755"))
+
+	devices := []struct {
+		name  string
+		major int
+		minor int
+	}{
+		{"null", 1, 3},
+		{"zero", 1, 5},
+		{"random", 1, 8},
+		{"urandom", 1, 9},
+		{"tty", 5, 0},
+	}
+
+	for _, d := range devices {
+		path := "/dev/" + d.name
+		// The device number combines the major and minor numbers
+		dev := d.major<<8 | d.minor
+		must(syscall.Mknod(path, syscall.S_IFCHR|0666, dev))
+		// Make sure anyone can use it (mknod can be affected by umask)
+		must(os.Chmod(path, 0666))
+	}
 }
 
 func must(err error) {
