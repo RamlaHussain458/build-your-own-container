@@ -83,6 +83,7 @@ sudo ./container run /bin/sh
 - Mounting `/proc` so `ps` shows only the container's processes
 - Unmounting and removing the old root so the host filesystem cannot be reached
 - A cgroups v2 memory limit (50 MB), with the cgroup cleaned up when the container exits
+- A minimal /dev (null, zero, random, urandom, tty) so ordinary tools work inside the container
 - Basic usage check and clearer error messages
 
 ## Requirements
