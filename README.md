@@ -15,6 +15,7 @@ Running one command starts a shell inside a sealed environment where:
 - the **hostname** is different from your real machine (UTS namespace)
 - the shell is **process number 1** and cannot see any host processes (PID namespace)
 - the **filesystem** is Alpine Linux, and the host's files are completely hidden (mount namespace + `pivot_root`)
+- the **memory** is limited to 50 MB (cgroups v2)
 
 ## Demo
 
@@ -39,6 +40,12 @@ PID   USER     TIME  COMMAND
 ```
 
 Only three processes exist inside the container, while the host has dozens.
+
+### Memory limit demo
+
+The container is capped at 50 MB. A process that exceeds it is killed by the kernel, and `memory.events` records the kill.
+
+![cgroup memory limit demo](screenshots/cgroup-memory-limit.png)
 
 ## How it works
 
@@ -75,6 +82,7 @@ sudo ./container run /bin/sh
 - Setting a custom hostname inside the container
 - Mounting `/proc` so `ps` shows only the container's processes
 - Unmounting and removing the old root so the host filesystem cannot be reached
+- A cgroups v2 memory limit (50 MB), with the cgroup cleaned up when the container exits
 - Basic usage check and clearer error messages
 
 ## Requirements
@@ -129,7 +137,7 @@ build-your-own-container/
 ├── main.go          The whole container runtime
 ├── go.mod           Go module definition
 ├── README.md        This file
-├── CODE_NOTES.md    Detailed walkthrough of the code and concepts
+├── screenshots/     Demo screenshot used in this README
 └── .gitignore       Ignores rootfs/, the compiled binary and the Alpine download
 ```
 
@@ -137,7 +145,7 @@ build-your-own-container/
 
 This is a learning project, so many things real container engines do are missing:
 
-- **No resource limits.** There are no cgroups, so a process can use all CPU and memory.
+- **Only memory is limited.** There is a 50 MB memory cap but no CPU limit yet.
 - **Shared network.** There is no network namespace, so the container uses the host's network.
 - **Runs as root.** There is no user namespace, so root inside is root on the host.
 - **No security hardening.** No dropped capabilities, no seccomp filter.
@@ -152,7 +160,7 @@ This is a learning project, so many things real container engines do are missing
 | `no such file or directory` for `rootfs` | Run the program from the folder that contains `rootfs`. |
 | `exec: "/bin/bash": no such file` | Alpine does not include bash. Use `/bin/sh`. |
 | `ps` shows nothing or errors | `/proc` was not mounted inside the container. |
-| `go: command not found` under `sudo` | Build without sudo (`go build ...`), and only use `sudo` to run `./container`. |
+| `go: command not found` under `sudo` | Build without sudo (`go build ...`), and only se `sudo` to run `./container`. |
 
 ## Roadmap
 
@@ -160,7 +168,8 @@ This is a learning project, so many things real container engines do are missing
 - [x] `pivot_root` into an Alpine root filesystem
 - [x] Custom hostname and `/proc`
 - [x] Hide the host filesystem
-- [ ] Memory and CPU limits with cgroups v2
+- [x] Memory limit with cgroups v2
+- [ ] CPU limit with cgroups v2
 - [ ] Network namespace with a virtual ethernet pair
 - [ ] User namespace (map container root to an unprivileged host user)
 - [ ] Script to download and extract the rootfs automatically
