@@ -4,7 +4,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"syscall"
+)
+
+const (
+	cgroupRoot  = "/sys/fs/cgroup"
+	cgroupName  = "mycontainer"
+	memoryLimit = 50 * 1024 * 1024 // 50 MB, written in bytes
 )
 
 func main() {
@@ -27,9 +35,39 @@ func main() {
 func parent() {
 	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		// New hostname space, new process-ID space, new mount space
 		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
 	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	err := cmd.Run()
+
+	// The container has stopped, so remove its cgroup folder (errors ignored)
+	os.Remove(filepath.Join(cgroupRoot, cgroupName))
+
+	if err != nil {
+		fmt.Println("ERROR", err)
+		os.Exit(1)
+	}
+}
+
+// child runs inside the new namespaces and sets up the container world.
+func child() {
+	// Must happen BEFORE pivot_root, while /sys/fs/cgroup is still visible
+	cgroup()
+
+	must(syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""))
+	must(syscall.Mount("rootfs", "rootfs", "", syscall.MS_BIND|syscall.MS_REC, ""))
+	must(os.MkdirAll("rootfs/oldrootfs", 0700))
+	must(syscall.PivotRoot("rootfs", "rootfs/oldrootfs"))
+	must(os.Chdir("/"))
+	must(syscall.Sethostname([]byte("mycontainer")))
+	must(syscall.Mount("proc", "/proc", "proc", 0, ""))
+	must(syscall.Unmount("/oldrootfs", syscall.MNT_DETACH))
+	must(os.Remove("/oldrootfs"))
+
+	cmd := exec.Command(os.Args[2], os.Args[3:]...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -40,39 +78,22 @@ func parent() {
 	}
 }
 
-// child runs inside the new namespaces and sets up the container world.
-func child() {
-	// Stop our mounts from leaking to the host (needed by pivot_root on modern systems)
-	must(syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""))
+// cgroup creates a cgroup (a folder), sets a memory limit, and puts this process in it.
+func cgroup() {
+	// Make sure the memory controller is switched on for child cgroups
+	_ = os.WriteFile(filepath.Join(cgroupRoot, "cgroup.subtree_control"), []byte("+memory"), 0700)
 
-	// pivot_root needs the new root to be a mount point, so bind it onto itself
-	must(syscall.Mount("rootfs", "rootfs", "", syscall.MS_BIND|syscall.MS_REC, ""))
-	must(os.MkdirAll("rootfs/oldrootfs", 0700))
+	dir := filepath.Join(cgroupRoot, cgroupName)
+	must(os.MkdirAll(dir, 0755))
 
-	// Swap the root: "rootfs" becomes "/", the old root moves to /oldrootfs
-	must(syscall.PivotRoot("rootfs", "rootfs/oldrootfs"))
-	must(os.Chdir("/"))
+	// The memory limit, in bytes
+	must(os.WriteFile(filepath.Join(dir, "memory.max"), []byte(strconv.Itoa(memoryLimit)), 0700))
 
-	// Give the container its own hostname
-	must(syscall.Sethostname([]byte("mycontainer")))
+	// Forbid swap too, so the process cannot dodge the limit (ignore if unsupported)
+	_ = os.WriteFile(filepath.Join(dir, "memory.swap.max"), []byte("0"), 0700)
 
-	// Mount /proc so tools like "ps" work
-	must(syscall.Mount("proc", "/proc", "proc", 0, ""))
-
-	// Hide the host filesystem completely
-	must(syscall.Unmount("/oldrootfs", syscall.MNT_DETACH))
-	must(os.Remove("/oldrootfs"))
-
-	// Finally run the command the user asked for
-	cmd := exec.Command(os.Args[2], os.Args[3:]...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
-		fmt.Println("ERROR", err)
-		os.Exit(1)
-	}
+	// Writing "0" means "the process doing the writing", so we join the cgroup
+	must(os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte("0"), 0700))
 }
 
 func must(err error) {
