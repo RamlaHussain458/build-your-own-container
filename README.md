@@ -16,6 +16,7 @@ Running one command starts a shell inside a sealed environment where:
 - the shell is **process number 1** and cannot see any host processes (PID namespace)
 - the **filesystem** is Alpine Linux, and the host's files are completely hidden (mount namespace + `pivot_root`)
 - the **memory** is limited to 50 MB (cgroups v2)
+- the **CPU** is limited to 20% of one core (cgroups v2)
 
 ## Demo
 
@@ -46,6 +47,23 @@ Only three processes exist inside the container, while the host has dozens.
 The container is capped at 50 MB. A process that exceeds it is killed by the kernel, and `memory.events` records the kill.
 
 ![cgroup memory limit demo](screenshots/cgroup-memory-limit.png)
+
+### CPU limit demo
+
+The container is capped at 20% of one CPU core. A loop that tries to use 100% of a core is throttled by the kernel, and `top` shows it at 20%.
+
+![CPU limit demo](screenshots/cpu-limit.png)
+
+Output of `cat /sys/fs/cgroup/mycontainer/cpu.stat` after a 20 second busy loop:
+
+```text
+usage_usec 4021339
+nr_periods 204
+nr_throttled 200
+throttled_usec 15983228
+```
+
+The loop wanted 20 seconds of CPU time but received about 4 seconds (20%). The kernel paused it for the other 16 seconds.
 
 ## How it works
 
@@ -84,6 +102,8 @@ sudo ./container run /bin/sh
 - Unmounting and removing the old root so the host filesystem cannot be reached
 - A cgroups v2 memory limit (50 MB), with the cgroup cleaned up when the container exits
 - A minimal /dev (null, zero, random, urandom, tty) so ordinary tools work inside the container
+- A cgroups v2 CPU limit (20% of one core)
+- Exit codes from the contained command are passed through, like real container runtimes
 - Basic usage check and clearer error messages
 
 ## Requirements
@@ -146,7 +166,7 @@ build-your-own-container/
 
 This is a learning project, so many things real container engines do are missing:
 
-- **Only memory is limited.** There is a 50 MB memory cap but no CPU limit yet.
+- **Only memory and CPU are limited.** There are no disk or network limits.
 - **Shared network.** There is no network namespace, so the container uses the host's network.
 - **Runs as root.** There is no user namespace, so root inside is root on the host.
 - **No security hardening.** No dropped capabilities, no seccomp filter.
@@ -170,7 +190,7 @@ This is a learning project, so many things real container engines do are missing
 - [x] Custom hostname and `/proc`
 - [x] Hide the host filesystem
 - [x] Memory limit with cgroups v2
-- [ ] CPU limit with cgroups v2
+- [x] CPU limit with cgroups v2
 - [ ] Network namespace with a virtual ethernet pair
 - [ ] User namespace (map container root to an unprivileged host user)
 - [ ] Script to download and extract the rootfs automatically
