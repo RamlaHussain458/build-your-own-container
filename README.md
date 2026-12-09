@@ -117,19 +117,13 @@ sudo ./container run /bin/sh
 
 ```bash
 # 1. Clone the repo (inside your Linux home folder, NOT under /mnt/c)
-git clone git@github.com:RamlaHussain458/build-your-own-container.git
+git clone https://github.com/RamlaHussain458/build-your-own-container.git
 cd build-your-own-container
 
-# 2. Download the Alpine "MINI ROOT FILESYSTEM" for your CPU type
-#    (check yours with: uname -m)
-#    Get the link from https://alpinelinux.org/downloads/
-wget <link-to-alpine-minirootfs-tar.gz>
+# 2. Download and extract the Alpine root filesystem into ./rootfs
+./setup-rootfs.sh
 
-# 3. Extract it into a folder named rootfs
-mkdir rootfs
-sudo tar -xzf alpine-minirootfs-*.tar.gz -C rootfs
-
-# 4. Build
+# 3. Build
 go build -o container main.go
 ```
 
@@ -157,6 +151,7 @@ You can run other programs too, for example `sudo ./container run /bin/echo hell
 build-your-own-container/
 ├── main.go          The whole container runtime
 ├── go.mod           Go module definition
+├── setup-rootfs.sh  Downloads and extracts the Alpine root filesystem
 ├── README.md        This file
 ├── screenshots/     Demo screenshot used in this README
 └── .gitignore       Ignores rootfs/, the compiled binary and the Alpine download
@@ -179,6 +174,7 @@ This is a learning project, so many things real container engines do are missing
 | `panic: ... invalid argument` at `PivotRoot` | Mounts were still shared. Make sure the `MS_PRIVATE` remount line runs before it. |
 | `operation not permitted` | You forgot `sudo`. |
 | `no such file or directory` for `rootfs` | Run the program from the folder that contains `rootfs`. |
+| `rootfs folder not found` | Run `./setup-rootfs.sh` to download the Alpine filesystem, and run the program from the project folder. |
 | `exec: "/bin/bash": no such file` | Alpine does not include bash. Use `/bin/sh`. |
 | `ps` shows nothing or errors | `/proc` was not mounted inside the container. |
 | `go: command not found` under `sudo` | Build without sudo (`go build ...`), and only se `sudo` to run `./container`. |
@@ -193,7 +189,7 @@ This is a learning project, so many things real container engines do are missing
 - [x] CPU limit with cgroups v2
 - [ ] Network namespace with a virtual ethernet pair
 - [ ] User namespace (map container root to an unprivileged host user)
-- [ ] Script to download and extract the rootfs automatically
+- [x] Script to download and extract the rootfs automatically
 - [ ] Image layers with a copy-on-write filesystem
 
 ## Credits and further reading

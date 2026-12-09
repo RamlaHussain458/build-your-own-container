@@ -36,6 +36,12 @@ func main() {
 
 // parent re-runs this same program as "child", inside new namespaces.
 func parent() {
+	// Check that the root filesystem exists before doing anything else
+	if _, err := os.Stat("rootfs"); err != nil {
+		fmt.Println("rootfs folder not found. Run ./setup-rootfs.sh first.")
+		os.Exit(1)
+	}
+
 	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
