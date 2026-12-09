@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +14,8 @@ const (
 	cgroupRoot  = "/sys/fs/cgroup"
 	cgroupName  = "mycontainer"
 	memoryLimit = 50 * 1024 * 1024 // 50 MB, written in bytes
+	cpuQuota    = 20000            // microseconds of CPU time allowed...
+	cpuPeriod   = 100000           // ...in every 100000 microsecond window (20% of one core)
 )
 
 func main() {
@@ -47,8 +50,7 @@ func parent() {
 	os.Remove(filepath.Join(cgroupRoot, cgroupName))
 
 	if err != nil {
-		fmt.Println("ERROR", err)
-		os.Exit(1)
+		exitWith(err)
 	}
 }
 
@@ -74,15 +76,30 @@ func child() {
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
-		fmt.Println("ERROR", err)
-		os.Exit(1)
+		exitWith(err)
 	}
 }
 
-// cgroup creates a cgroup (a folder), sets a memory limit, and puts this process in it.
+// exitWith exits quietly with the command's own exit code.
+// Any other kind of error is printed and exits with code 1.
+func exitWith(err error) {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		code := exitErr.ExitCode()
+		if code < 0 { // -1 means the command was ended by a signal
+			code = 1
+		}
+		os.Exit(code)
+	}
+	fmt.Println("ERROR", err)
+	os.Exit(1)
+}
+
+// cgroup creates a cgroup (a folder), sets memory and CPU limits, and puts this process in it.
 func cgroup() {
-	// Make sure the memory controller is switched on for child cgroups
+	// Switch on the memory and cpu controllers for child cgroups (ignore if already on)
 	_ = os.WriteFile(filepath.Join(cgroupRoot, "cgroup.subtree_control"), []byte("+memory"), 0700)
+	_ = os.WriteFile(filepath.Join(cgroupRoot, "cgroup.subtree_control"), []byte("+cpu"), 0700)
 
 	dir := filepath.Join(cgroupRoot, cgroupName)
 	must(os.MkdirAll(dir, 0755))
@@ -92,6 +109,10 @@ func cgroup() {
 
 	// Forbid swap too, so the process cannot dodge the limit (ignore if unsupported)
 	_ = os.WriteFile(filepath.Join(dir, "memory.swap.max"), []byte("0"), 0700)
+
+	// The CPU limit, written as "<quota> <period>"
+	cpuMax := fmt.Sprintf("%d %d", cpuQuota, cpuPeriod)
+	must(os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(cpuMax), 0700))
 
 	// Writing "0" means "the process doing the writing", so we join the cgroup
 	must(os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte("0"), 0700))
