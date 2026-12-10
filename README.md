@@ -168,6 +168,7 @@ build-your-own-container/
 ├── go.mod           Go module definition
 ├── setup-rootfs.sh  Downloads and extracts the Alpine root filesystem
 ├── README.md        This file
+├── LICENSE          MIT license
 ├── screenshots/     Demo screenshots used in this README
 └── .gitignore       Ignores rootfs/, the compiled binary and the Alpine download
 ```
@@ -215,6 +216,10 @@ This is a learning project, so many things real container engines do are missing
 - Julian Friedman, "Build Your Own Container Using Less than 100 Lines of Go", InfoQ (2016)
 - [build-your-own-x](https://github.com/codecrafters-io/build-your-own-x) by CodeCrafters
 - Linux man pages: `namespaces(7)`, `pivot_root(2)`, `mount(2)`, `cgroups(7)`
+
+## License
+
+MIT License. See the [LICENSE](LICENSE) file.
 
 ## Author
 
