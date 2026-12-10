@@ -55,12 +55,6 @@ The container is capped at 20% of one CPU core. A loop that tries to use 100% of
 
 ![CPU limit demo](screenshots/cpu-limit.png)
 
-### Network namespace demo
-
-The container has its own network interface (eth0, 10.200.0.2) and can ping the host (10.200.0.1) over a virtual cable. The host can ping the container too. Internet access is not set up yet. When the container exits, the cable is removed automatically.
-
-![Network namespace demo](screenshots/network.png)
-
 Output of `cat /sys/fs/cgroup/mycontainer/cpu.stat` after a 20 second busy loop:
 
 ```text
@@ -72,6 +66,12 @@ throttled_usec 15983228
 
 The loop wanted 20 seconds of CPU time but received about 4 seconds (20%). The kernel paused it for the other 16 seconds.
 
+### Network namespace demo
+
+The container has its own network interface (eth0, 10.200.0.2) and can ping the host (10.200.0.1) over a virtual cable. The host can ping the container too. Internet access is not set up yet. When the container exits, the cable is removed automatically.
+
+![Network namespace demo](screenshots/network.png)
+
 ## How it works
 
 ```text
@@ -79,17 +79,19 @@ sudo ./container run /bin/sh
         |
         v
   parent()   Re-executes this same program as "child",
-             but inside NEW namespaces (UTS, PID, mount).
+             but inside NEW namespaces (UTS, PID, mount, network).
         |
         v
   child()    Now running as PID 1 inside those namespaces:
-             1. Make all mounts private (stop leaks to the host)
-             2. Bind-mount ./rootfs onto itself (pivot_root needs a mount point)
-             3. pivot_root: ./rootfs becomes "/", old root moves to /oldrootfs
-             4. Set the hostname
-             5. Mount /proc so tools like ps work
-             6. Detach and delete /oldrootfs (the host filesystem disappears)
-             7. Run the requested command (/bin/sh)
+             1. Join the cgroup (memory and CPU limits)
+             2. Set up the network (rename the virtual cable to eth0, give it an address)
+             3. Make all mounts private (stop leaks to the host)
+             4. Bind-mount ./rootfs onto itself (pivot_root needs a mount point)
+             5. pivot_root: ./rootfs becomes "/", old root moves to /oldrootfs
+             6. Set the hostname
+             7. Mount /proc and create a minimal /dev
+             8. Detach and delete /oldrootfs (the host filesystem disappears)
+             9. Run the requested command (/bin/sh)
 ```
 
 ### Concepts used
@@ -163,7 +165,7 @@ build-your-own-container/
 ├── go.mod           Go module definition
 ├── setup-rootfs.sh  Downloads and extracts the Alpine root filesystem
 ├── README.md        This file
-├── screenshots/     Demo screenshot used in this README
+├── screenshots/     Demo screenshots used in this README
 └── .gitignore       Ignores rootfs/, the compiled binary and the Alpine download
 ```
 
@@ -172,7 +174,7 @@ build-your-own-container/
 This is a learning project, so many things real container engines do are missing:
 
 - **Only memory and CPU are limited.** There are no disk or network limits.
-- **No internet access.** The container has its own network and can reach the host over a virtual cable (10.200.0.0/24), but there is no NAT, so it cannot reach the internet yet.M- **Shared network.** There is no network namespace, so the container uses the host's network.
+- **No internet access.** The container has its own network and can reach the host over a virtual cable (10.200.0.0/24), but there is no NAT, so it cannot reach the internet yet.
 - **Runs as root.** There is no user namespace, so root inside is root on the host.
 - **No security hardening.** No dropped capabilities, no seccomp filter.
 - **No images or layers.** The root filesystem is one plain folder, and changes made inside the container persist in `./rootfs`.
@@ -187,7 +189,7 @@ This is a learning project, so many things real container engines do are missing
 | `rootfs folder not found` | Run `./setup-rootfs.sh` to download the Alpine filesystem, and run the program from the project folder. |
 | `exec: "/bin/bash": no such file` | Alpine does not include bash. Use `/bin/sh`. |
 | `ps` shows nothing or errors | `/proc` was not mounted inside the container. |
-| `go: command not found` under `sudo` | Build without sudo (`go build ...`), and only se `sudo` to run `./container`. |
+| `go: command not found` under `sudo` | Build without sudo (`go build ...`), and only use `sudo` to run `./container`. |
 
 ## Roadmap
 
