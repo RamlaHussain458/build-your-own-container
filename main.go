@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+	"time"
 )
 
 const (
@@ -16,6 +17,12 @@ const (
 	memoryLimit = 50 * 1024 * 1024 // 50 MB, written in bytes
 	cpuQuota    = 20000            // microseconds of CPU time allowed...
 	cpuPeriod   = 100000           // ...in every 100000 microsecond window (20% of one core)
+
+	hostVeth  = "veth-host" // the host's end of the virtual cable
+	childVeth = "veth-cont" // the container's end (renamed to eth0 inside)
+	hostIP    = "10.200.0.1"
+	hostCIDR  = hostIP + "/24"
+	childCIDR = "10.200.0.2/24"
 )
 
 func main() {
@@ -44,13 +51,27 @@ func parent() {
 
 	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
+		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET,
 	}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	err := cmd.Run()
+	// Start the child without waiting, so we learn its process ID
+	if err := cmd.Start(); err != nil {
+		exitWith(err)
+	}
+
+	// Connect the container to the host with a virtual network cable
+	if err := setupHostNetwork(cmd.Process.Pid); err != nil {
+		fmt.Println("network setup failed:", err)
+		cmd.Process.Kill()
+		cmd.Wait()
+		os.Remove(filepath.Join(cgroupRoot, cgroupName))
+		os.Exit(1)
+	}
+
+	err := cmd.Wait()
 
 	// The container has stopped, so remove its cgroup folder (errors ignored)
 	os.Remove(filepath.Join(cgroupRoot, cgroupName))
@@ -62,8 +83,10 @@ func parent() {
 
 // child runs inside the new namespaces and sets up the container world.
 func child() {
-	// Must happen BEFORE pivot_root, while /sys/fs/cgroup is still visible
+	// These must happen BEFORE pivot_root, while /sys/fs/cgroup and the
+	// host's "ip" tool are still visible
 	cgroup()
+	setupChildNetwork()
 
 	must(syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""))
 	must(syscall.Mount("rootfs", "rootfs", "", syscall.MS_BIND|syscall.MS_REC, ""))
@@ -99,6 +122,62 @@ func exitWith(err error) {
 	}
 	fmt.Println("ERROR", err)
 	os.Exit(1)
+}
+
+// ip runs the "ip" command (from the iproute2 package) with the given arguments.
+func ip(args ...string) error {
+	out, err := exec.Command("ip", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("ip %v: %v: %s", args, err, out)
+	}
+	return nil
+}
+
+// setupHostNetwork runs on the host. It creates the virtual cable (a veth pair),
+// moves one end into the container's network namespace, and configures the other.
+func setupHostNetwork(pid int) error {
+	// Remove a leftover cable from an earlier crashed run (error ignored)
+	exec.Command("ip", "link", "del", hostVeth).Run()
+
+	steps := [][]string{
+		{"link", "add", hostVeth, "type", "veth", "peer", "name", childVeth},
+		{"link", "set", childVeth, "netns", strconv.Itoa(pid)},
+		{"addr", "add", hostCIDR, "dev", hostVeth},
+		{"link", "set", hostVeth, "up"},
+	}
+	for _, step := range steps {
+		if err := ip(step...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setupChildNetwork runs inside the container. It waits for its end of the cable
+// to arrive, then names it eth0, gives it an address and switches it on.
+func setupChildNetwork() {
+	found := false
+	for i := 0; i < 50; i++ { // wait up to 5 seconds
+		if err := ip("link", "show", childVeth); err == nil {
+			found = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !found {
+		panic("network interface " + childVeth + " never appeared")
+	}
+
+	steps := [][]string{
+		{"link", "set", "lo", "up"},
+		{"link", "set", childVeth, "name", "eth0"},
+		{"addr", "add", childCIDR, "dev", "eth0"},
+		{"link", "set", "eth0", "up"},
+		{"route", "add", "default", "via", hostIP},
+	}
+	for _, step := range steps {
+		must(ip(step...))
+	}
 }
 
 // cgroup creates a cgroup (a folder), sets memory and CPU limits, and puts this process in it.

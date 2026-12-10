@@ -17,6 +17,7 @@ Running one command starts a shell inside a sealed environment where:
 - the **filesystem** is Alpine Linux, and the host's files are completely hidden (mount namespace + `pivot_root`)
 - the **memory** is limited to 50 MB (cgroups v2)
 - the **CPU** is limited to 20% of one core (cgroups v2)
+- the **network** is isolated: the container has its own network stack, connected to the host by a virtual cable
 
 ## Demo
 
@@ -53,6 +54,12 @@ The container is capped at 50 MB. A process that exceeds it is killed by the ker
 The container is capped at 20% of one CPU core. A loop that tries to use 100% of a core is throttled by the kernel, and `top` shows it at 20%.
 
 ![CPU limit demo](screenshots/cpu-limit.png)
+
+### Network namespace demo
+
+The container has its own network interface (eth0, 10.200.0.2) and can ping the host (10.200.0.1) over a virtual cable. The host can ping the container too. Internet access is not set up yet. When the container exits, the cable is removed automatically.
+
+![Network namespace demo](screenshots/network.png)
 
 Output of `cat /sys/fs/cgroup/mycontainer/cpu.stat` after a 20 second busy loop:
 
@@ -92,6 +99,7 @@ sudo ./container run /bin/sh
 | UTS namespace | `CLONE_NEWUTS` | Hostname and domain name |
 | PID namespace | `CLONE_NEWPID` | The list of process IDs (the container sees itself as PID 1) |
 | Mount namespace | `CLONE_NEWNS` | The mount table, so the container can have its own filesystem |
+| Network namespace | `CLONE_NEWNET` | Network interfaces, IP addresses and routes |
 | `pivot_root` | `syscall.PivotRoot` | Swaps the root filesystem for a new one |
 
 ## What I added beyond the original tutorial
@@ -104,6 +112,7 @@ sudo ./container run /bin/sh
 - A minimal /dev (null, zero, random, urandom, tty) so ordinary tools work inside the container
 - A cgroups v2 CPU limit (20% of one core)
 - Exit codes from the contained command are passed through, like real container runtimes
+- A network namespace with a virtual ethernet (veth) pair: the container is 10.200.0.2 and the host side is 10.200.0.1
 - Basic usage check and clearer error messages
 
 ## Requirements
@@ -111,6 +120,7 @@ sudo ./container run /bin/sh
 - Linux, or **Windows with WSL2** (Ubuntu). It will not run on plain Windows or macOS, because namespaces and `pivot_root` are Linux kernel features.
 - Go (installed with `sudo apt install golang-go`)
 - Root access (`sudo`), because creating namespaces needs administrator privileges
+- The `ip` command (package `iproute2`, preinstalled on Ubuntu), used to create the virtual network cable
 - An Alpine Linux mini root filesystem
 
 ## Setup
@@ -162,7 +172,7 @@ build-your-own-container/
 This is a learning project, so many things real container engines do are missing:
 
 - **Only memory and CPU are limited.** There are no disk or network limits.
-- **Shared network.** There is no network namespace, so the container uses the host's network.
+- **No internet access.** The container has its own network and can reach the host over a virtual cable (10.200.0.0/24), but there is no NAT, so it cannot reach the internet yet.M- **Shared network.** There is no network namespace, so the container uses the host's network.
 - **Runs as root.** There is no user namespace, so root inside is root on the host.
 - **No security hardening.** No dropped capabilities, no seccomp filter.
 - **No images or layers.** The root filesystem is one plain folder, and changes made inside the container persist in `./rootfs`.
@@ -187,7 +197,7 @@ This is a learning project, so many things real container engines do are missing
 - [x] Hide the host filesystem
 - [x] Memory limit with cgroups v2
 - [x] CPU limit with cgroups v2
-- [ ] Network namespace with a virtual ethernet pair
+- [x] Network namespace with a virtual ethernet pair
 - [ ] User namespace (map container root to an unprivileged host user)
 - [x] Script to download and extract the rootfs automatically
 - [ ] Image layers with a copy-on-write filesystem
