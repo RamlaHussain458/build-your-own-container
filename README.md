@@ -1,6 +1,6 @@
 # Build Your Own Container (in Go)
 
-A tiny container runtime written in Go, built to understand what Docker actually does under the hood. It runs a command inside an isolated Linux environment using **namespaces** and **pivot_root**, with Alpine Linux as the container's filesystem.
+A tiny container runtime written in Go, built to understand what Docker actually does under the hood. It runs a command inside an isolated Linux environment using **namespaces**, **cgroups** and **pivot_root**, with Alpine Linux as the container's filesystem.
 
 > **Educational project.** This is not secure and must not be used in production.
 
@@ -102,6 +102,7 @@ sudo ./container run /bin/sh
 | PID namespace | `CLONE_NEWPID` | The list of process IDs (the container sees itself as PID 1) |
 | Mount namespace | `CLONE_NEWNS` | The mount table, so the container can have its own filesystem |
 | Network namespace | `CLONE_NEWNET` | Network interfaces, IP addresses and routes |
+| cgroups v2 | `memory.max`, `cpu.max` | How much memory and CPU the container may use |
 | `pivot_root` | `syscall.PivotRoot` | Swaps the root filesystem for a new one |
 
 ## What I added beyond the original tutorial
@@ -152,6 +153,8 @@ hostname                 # mycontainer
 cat /etc/os-release      # Alpine Linux
 ls /                     # Alpine's folders, not your host's
 ps                       # only a few processes, shell is PID 1
+ip addr                  # eth0 with 10.200.0.2
+ping -c 2 10.200.0.1     # reach the host over the virtual cable
 exit                     # leave the container
 ```
 
@@ -189,6 +192,8 @@ This is a learning project, so many things real container engines do are missing
 | `rootfs folder not found` | Run `./setup-rootfs.sh` to download the Alpine filesystem, and run the program from the project folder. |
 | `exec: "/bin/bash": no such file` | Alpine does not include bash. Use `/bin/sh`. |
 | `ps` shows nothing or errors | `/proc` was not mounted inside the container. |
+| `ip: command not found` or `network setup failed` | Install the tool with `sudo apt install iproute2`. If it still fails, check that nothing else on your machine uses the 10.200.0.0/24 network. |
+| `panic: network interface veth-cont never appeared` | The host side of the cable could not be created. Run with `sudo` and read any message printed just above the panic. |
 | `go: command not found` under `sudo` | Build without sudo (`go build ...`), and only use `sudo` to run `./container`. |
 
 ## Roadmap
@@ -200,6 +205,7 @@ This is a learning project, so many things real container engines do are missing
 - [x] Memory limit with cgroups v2
 - [x] CPU limit with cgroups v2
 - [x] Network namespace with a virtual ethernet pair
+- [ ] Internet access for the container (NAT and DNS)
 - [ ] User namespace (map container root to an unprivileged host user)
 - [x] Script to download and extract the rootfs automatically
 - [ ] Image layers with a copy-on-write filesystem
