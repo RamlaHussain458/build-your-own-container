@@ -17,7 +17,7 @@ Running one command starts a shell inside a sealed environment where:
 - the **filesystem** is Alpine Linux, and the host's files are completely hidden (mount namespace + `pivot_root`)
 - the **memory** is limited to 50 MB (cgroups v2)
 - the **CPU** is limited to 20% of one core (cgroups v2)
-- the **network** is isolated: the container has its own network stack, connected to the host by a virtual cable
+- the **network** is isolated: the container has its own network stack, connected to the host by a virtual cable, and shares the host's internet connection (NAT)
 
 ## Demo
 
@@ -68,7 +68,7 @@ The loop wanted 20 seconds of CPU time but received about 4 seconds (20%). The k
 
 ### Network namespace demo
 
-The container has its own network interface (eth0, 10.200.0.2) and can ping the host (10.200.0.1) over a virtual cable. The host can ping the container too. Internet access is not set up yet. When the container exits, the cable is removed automatically.
+The container has its own network interface (eth0, 10.200.0.2) and can ping the host (10.200.0.1) over a virtual cable. The host can ping the container too. Through NAT and public DNS servers, the container can also reach the internet. When the container exits, the cable and the NAT rule are removed automatically.
 
 ![Network namespace demo](screenshots/network.png)
 
@@ -89,7 +89,7 @@ sudo ./container run /bin/sh
              4. Bind-mount ./rootfs onto itself (pivot_root needs a mount point)
              5. pivot_root: ./rootfs becomes "/", old root moves to /oldrootfs
              6. Set the hostname
-             7. Mount /proc and create a minimal /dev
+             7. Mount /proc, create a minimal /dev and set the DNS servers
              8. Detach and delete /oldrootfs (the host filesystem disappears)
              9. Run the requested command (/bin/sh)
 ```
@@ -116,6 +116,7 @@ sudo ./container run /bin/sh
 - A cgroups v2 CPU limit (20% of one core)
 - Exit codes from the contained command are passed through, like real container runtimes
 - A network namespace with a virtual ethernet (veth) pair: the container is 10.200.0.2 and the host side is 10.200.0.1
+- NAT and DNS: the container can reach the internet, and the NAT rule and IP forwarding setting are restored when it exits
 - Basic usage check and clearer error messages
 
 ## Requirements
@@ -124,6 +125,7 @@ sudo ./container run /bin/sh
 - Go (installed with `sudo apt install golang-go`)
 - Root access (`sudo`), because creating namespaces needs administrator privileges
 - The `ip` command (package `iproute2`, preinstalled on Ubuntu), used to create the virtual network cable
+- `iptables` (install with `sudo apt install iptables` if missing), used to share the host internet connection (NAT)
 - An Alpine Linux mini root filesystem
 
 ## Setup
@@ -178,7 +180,7 @@ build-your-own-container/
 This is a learning project, so many things real container engines do are missing:
 
 - **Only memory and CPU are limited.** There are no disk or network limits.
-- **No internet access.** The container has its own network and can reach the host over a virtual cable (10.200.0.0/24), but there is no NAT, so it cannot reach the internet yet.
+- **Basic NAT only.** The container reaches the internet through one masquerade rule and public DNS servers (1.1.1.1 and 8.8.8.8). There is no firewall, no port forwarding and no IPv6.
 - **Runs as root.** There is no user namespace, so root inside is root on the host.
 - **No security hardening.** No dropped capabilities, no seccomp filter.
 - **No images or layers.** The root filesystem is one plain folder, and changes made inside the container persist in `./rootfs`.
@@ -195,6 +197,8 @@ This is a learning project, so many things real container engines do are missing
 | `ps` shows nothing or errors | `/proc` was not mounted inside the container. |
 | `ip: command not found` or `network setup failed` | Install the tool with `sudo apt install iproute2`. If it still fails, check that nothing else on your machine uses the 10.200.0.0/24 network. |
 | `panic: network interface veth-cont never appeared` | The host side of the cable could not be created. Run with `sudo` and read any message printed just above the panic. |
+| `warning: no internet access inside the container` | Install iptables with `sudo apt install iptables`, and make sure you run with `sudo`. |
+| Pings by IP work but names like google.com fail | The DNS servers (1.1.1.1 and 8.8.8.8) may be blocked on your network. Change them in `setupDNS()` in main.go. |
 | `go: command not found` under `sudo` | Build without sudo (`go build ...`), and only use `sudo` to run `./container`. |
 
 ## Roadmap
@@ -206,7 +210,7 @@ This is a learning project, so many things real container engines do are missing
 - [x] Memory limit with cgroups v2
 - [x] CPU limit with cgroups v2
 - [x] Network namespace with a virtual ethernet pair
-- [ ] Internet access for the container (NAT and DNS)
+- [x] Internet access for the container (NAT and DNS)
 - [ ] User namespace (map container root to an unprivileged host user)
 - [x] Script to download and extract the rootfs automatically
 - [ ] Image layers with a copy-on-write filesystem

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -23,7 +24,13 @@ const (
 	hostIP    = "10.200.0.1"
 	hostCIDR  = hostIP + "/24"
 	childCIDR = "10.200.0.2/24"
+	subnet    = "10.200.0.0/24"
+
+	ipForwardFile = "/proc/sys/net/ipv4/ip_forward"
 )
+
+// natRule disguises the container's outgoing traffic as coming from the host.
+var natRule = []string{"POSTROUTING", "-s", subnet, "!", "-d", subnet, "-j", "MASQUERADE"}
 
 func main() {
 	if len(os.Args) < 3 {
@@ -71,9 +78,16 @@ func parent() {
 		os.Exit(1)
 	}
 
+	// Share the host's internet connection with the container (NAT)
+	oldForward, natErr := enableNAT()
+	if natErr != nil {
+		fmt.Println("warning: no internet access inside the container:", natErr)
+	}
+
 	err := cmd.Wait()
 
-	// The container has stopped, so remove its cgroup folder (errors ignored)
+	// The container has stopped, so undo what we set up on the host
+	disableNAT(oldForward)
 	os.Remove(filepath.Join(cgroupRoot, cgroupName))
 
 	if err != nil {
@@ -96,6 +110,7 @@ func child() {
 	must(syscall.Sethostname([]byte("mycontainer")))
 	must(syscall.Mount("proc", "/proc", "proc", 0, ""))
 	setupDev()
+	setupDNS()
 	must(syscall.Unmount("/oldrootfs", syscall.MNT_DETACH))
 	must(os.Remove("/oldrootfs"))
 
@@ -131,6 +146,46 @@ func ip(args ...string) error {
 		return fmt.Errorf("ip %v: %v: %s", args, err, out)
 	}
 	return nil
+}
+
+// iptables runs the "iptables" command with the given arguments.
+func iptables(args ...string) error {
+	out, err := exec.Command("iptables", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("iptables %v: %v: %s", args, err, out)
+	}
+	return nil
+}
+
+// enableNAT lets the host forward packets and share its internet connection.
+// It returns the old forwarding setting so it can be restored afterwards.
+func enableNAT() (string, error) {
+	old, err := os.ReadFile(ipForwardFile)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(ipForwardFile, []byte("1"), 0644); err != nil {
+		return "", err
+	}
+
+	// Add the masquerade rule only if it is not there already
+	check := append([]string{"-t", "nat", "-C"}, natRule...)
+	if iptables(check...) != nil {
+		add := append([]string{"-t", "nat", "-A"}, natRule...)
+		if err := iptables(add...); err != nil {
+			return string(old), err
+		}
+	}
+	return string(old), nil
+}
+
+// disableNAT removes the firewall rule and restores the old forwarding setting.
+func disableNAT(oldForward string) {
+	del := append([]string{"-t", "nat", "-D"}, natRule...)
+	iptables(del...)
+	if old := strings.TrimSpace(oldForward); old != "" {
+		os.WriteFile(ipForwardFile, []byte(old), 0644)
+	}
 }
 
 // setupHostNetwork runs on the host. It creates the virtual cable (a veth pair),
@@ -178,6 +233,11 @@ func setupChildNetwork() {
 	for _, step := range steps {
 		must(ip(step...))
 	}
+}
+
+// setupDNS tells the container which servers turn names like google.com into addresses.
+func setupDNS() {
+	must(os.WriteFile("/etc/resolv.conf", []byte("nameserver 1.1.1.1\nnameserver 8.8.8.8\n"), 0644))
 }
 
 // cgroup creates a cgroup (a folder), sets memory and CPU limits, and puts this process in it.
