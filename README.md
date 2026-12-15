@@ -15,6 +15,7 @@ Running one command starts a shell inside a sealed environment where:
 - the **hostname** is different from your real machine (UTS namespace)
 - the shell is **process number 1** and cannot see any host processes (PID namespace)
 - the **filesystem** is Alpine Linux, and the host's files are completely hidden (mount namespace + `pivot_root`)
+- the **filesystem changes are temporary**: the Alpine base is read-only, and each container gets its own writable layer (overlayfs) that is deleted when it exits
 - the **memory** is limited to 50 MB (cgroups v2)
 - the **CPU** is limited to 20% of one core (cgroups v2)
 - the **network** is isolated: the container has its own network stack, connected to the host by a virtual cable, and shares the host's internet connection (NAT)
@@ -78,6 +79,12 @@ With NAT and DNS set up, the container can ping public addresses, resolve names 
 
 ![Internet access demo](screenshots/nat.png)
 
+### Image layers demo
+
+The Alpine base in `./rootfs` is read-only. Each container gets its own writable layer (overlayfs). A file created or edited inside the container lands in that layer, the base stays unchanged, and the layer is deleted when the container exits.
+
+![Image layers demo](screenshots/layers.png)
+
 ## How it works
 
 ```text
@@ -92,8 +99,8 @@ sudo ./container run /bin/sh
              1. Join the cgroup (memory and CPU limits)
              2. Set up the network (rename the virtual cable to eth0, give it an address)
              3. Make all mounts private (stop leaks to the host)
-             4. Bind-mount ./rootfs onto itself (pivot_root needs a mount point)
-             5. pivot_root: ./rootfs becomes "/", old root moves to /oldrootfs
+             4. Mount an overlay: read-only ./rootfs plus a fresh writable layer (it becomes the new root)
+             5. pivot_root: the overlay becomes "/", old root moves to /oldrootfs
              6. Set the hostname
              7. Mount /proc, create a minimal /dev and set the DNS servers
              8. Detach and delete /oldrootfs (the host filesystem disappears)
@@ -109,6 +116,7 @@ sudo ./container run /bin/sh
 | Mount namespace | `CLONE_NEWNS` | The mount table, so the container can have its own filesystem |
 | Network namespace | `CLONE_NEWNET` | Network interfaces, IP addresses and routes |
 | cgroups v2 | `memory.max`, `cpu.max` | How much memory and CPU the container may use |
+| overlayfs | `mount -t overlay` | Stacks a writable layer on a read-only base, so changes never touch `./rootfs` |
 | `pivot_root` | `syscall.PivotRoot` | Swaps the root filesystem for a new one |
 
 ## What I added beyond the original tutorial
@@ -123,6 +131,7 @@ sudo ./container run /bin/sh
 - Exit codes from the contained command are passed through, like real container runtimes
 - A network namespace with a virtual ethernet (veth) pair: the container is 10.200.0.2 and the host side is 10.200.0.1
 - NAT and DNS: the container can reach the internet, and the NAT rule and IP forwarding setting are restored when it exits
+- Image layers: the Alpine root filesystem is a read-only base layer, and an overlayfs (copy-on-write) writable layer is stacked on top for each container and deleted when it exits
 - Basic usage check and clearer error messages
 
 ## Requirements
@@ -132,6 +141,7 @@ sudo ./container run /bin/sh
 - Root access (`sudo`), because creating namespaces needs administrator privileges
 - The `ip` command (package `iproute2`, preinstalled on Ubuntu), used to create the virtual network cable
 - `iptables` (install with `sudo apt install iptables` if missing), used to share the host internet connection (NAT)
+- A Linux kernel with overlayfs (included in WSL2 and standard Ubuntu), used for the writable layer
 - An Alpine Linux mini root filesystem
 
 ## Setup
@@ -178,7 +188,7 @@ build-your-own-container/
 ├── README.md        This file
 ├── LICENSE          MIT license
 ├── screenshots/     Demo screenshots used in this README
-└── .gitignore       Ignores rootfs/, the compiled binary and the Alpine download
+└── .gitignore       Ignores rootfs/, containers/, the compiled binary and the Alpine download
 ```
 
 ## Limitations
@@ -189,7 +199,7 @@ This is a learning project, so many things real container engines do are missing
 - **Basic NAT only.** The container reaches the internet through one masquerade rule and public DNS servers (1.1.1.1 and 8.8.8.8). There is no firewall, no port forwarding and no IPv6.
 - **Runs as root.** There is no user namespace, so root inside is root on the host.
 - **No security hardening.** No dropped capabilities, no seccomp filter.
-- **No images or layers.** The root filesystem is one plain folder, and changes made inside the container persist in `./rootfs`.
+- **Only one base layer.** The Alpine base is a single read-only layer with one temporary writable layer on top. There is no image format, no layer caching and no way to save a container's changes as a new image.
 
 ## Troubleshooting
 
@@ -199,6 +209,8 @@ This is a learning project, so many things real container engines do are missing
 | `operation not permitted` | You forgot `sudo`. |
 | `no such file or directory` for `rootfs` | Run the program from the folder that contains `rootfs`. |
 | `rootfs folder not found` | Run `./setup-rootfs.sh` to download the Alpine filesystem, and run the program from the project folder. |
+| `panic: ... invalid argument` or `no such device` when mounting the overlay | Keep the project in the Linux home folder (not under `/mnt/c`), and check `grep overlay /proc/filesystems` lists overlay. |
+| A leftover `containers/` folder after a crash | It only holds discarded writable layers. Delete it with `sudo rm -rf containers`. |
 | `exec: "/bin/bash": no such file` | Alpine does not include bash. Use `/bin/sh`. |
 | `ps` shows nothing or errors | `/proc` was not mounted inside the container. |
 | `ip: command not found` or `network setup failed` | Install the tool with `sudo apt install iproute2`. If it still fails, check that nothing else on your machine uses the 10.200.0.0/24 network. |
@@ -219,7 +231,7 @@ This is a learning project, so many things real container engines do are missing
 - [x] Internet access for the container (NAT and DNS)
 - [ ] User namespace (map container root to an unprivileged host user)
 - [x] Script to download and extract the rootfs automatically
-- [ ] Image layers with a copy-on-write filesystem
+- [x] Image layers with a copy-on-write filesystem
 
 ## Credits and further reading
 

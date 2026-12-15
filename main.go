@@ -27,6 +27,9 @@ const (
 	subnet    = "10.200.0.0/24"
 
 	ipForwardFile = "/proc/sys/net/ipv4/ip_forward"
+
+	layersDir = "containers"    // where each container's writable layer lives
+	envRunDir = "CONTAINER_DIR" // how the parent tells the child which folder to use
 )
 
 // natRule disguises the container's outgoing traffic as coming from the host.
@@ -56,16 +59,30 @@ func parent() {
 		os.Exit(1)
 	}
 
+	// Make a private folder for this container's writable layer
+	runDir, err := filepath.Abs(filepath.Join(layersDir, strconv.Itoa(os.Getpid())))
+	if err != nil {
+		exitWith(err)
+	}
+	for _, sub := range []string{"upper", "work", "merged"} {
+		if err := os.MkdirAll(filepath.Join(runDir, sub), 0755); err != nil {
+			exitWith(err)
+		}
+	}
+
 	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET,
 	}
+	// Tell the child which folder holds its writable layer
+	cmd.Env = append(os.Environ(), envRunDir+"="+runDir)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
 	// Start the child without waiting, so we learn its process ID
 	if err := cmd.Start(); err != nil {
+		os.RemoveAll(runDir)
 		exitWith(err)
 	}
 
@@ -75,6 +92,7 @@ func parent() {
 		cmd.Process.Kill()
 		cmd.Wait()
 		os.Remove(filepath.Join(cgroupRoot, cgroupName))
+		os.RemoveAll(runDir)
 		os.Exit(1)
 	}
 
@@ -84,11 +102,14 @@ func parent() {
 		fmt.Println("warning: no internet access inside the container:", natErr)
 	}
 
-	err := cmd.Wait()
+	err = cmd.Wait()
 
 	// The container has stopped, so undo what we set up on the host
 	disableNAT(oldForward)
 	os.Remove(filepath.Join(cgroupRoot, cgroupName))
+
+	// Throw away the container's writable layer
+	os.RemoveAll(runDir)
 
 	if err != nil {
 		exitWith(err)
@@ -103,9 +124,12 @@ func child() {
 	setupChildNetwork()
 
 	must(syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""))
-	must(syscall.Mount("rootfs", "rootfs", "", syscall.MS_BIND|syscall.MS_REC, ""))
-	must(os.MkdirAll("rootfs/oldrootfs", 0700))
-	must(syscall.PivotRoot("rootfs", "rootfs/oldrootfs"))
+
+	// Stack the writable layer on top of the read-only rootfs
+	merged := mountOverlay()
+
+	must(os.MkdirAll(filepath.Join(merged, "oldrootfs"), 0700))
+	must(syscall.PivotRoot(merged, filepath.Join(merged, "oldrootfs")))
 	must(os.Chdir("/"))
 	must(syscall.Sethostname([]byte("mycontainer")))
 	must(syscall.Mount("proc", "/proc", "proc", 0, ""))
@@ -122,6 +146,27 @@ func child() {
 	if err := cmd.Run(); err != nil {
 		exitWith(err)
 	}
+}
+
+// mountOverlay combines the read-only ./rootfs (the base layer) with an empty writable
+// layer using overlayfs. Changes go to the writable layer, and the base is never touched.
+// It returns the folder where the combined filesystem appears.
+func mountOverlay() string {
+	runDir := os.Getenv(envRunDir)
+	if runDir == "" {
+		panic(envRunDir + " is not set")
+	}
+	os.Unsetenv(envRunDir) // do not leak this setting into the container
+
+	lower, err := filepath.Abs("rootfs")
+	must(err)
+	upper := filepath.Join(runDir, "upper")
+	work := filepath.Join(runDir, "work")
+	merged := filepath.Join(runDir, "merged")
+
+	options := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work)
+	must(syscall.Mount("overlay", merged, "overlay", 0, options))
+	return merged
 }
 
 // exitWith exits quietly with the command's own exit code.
