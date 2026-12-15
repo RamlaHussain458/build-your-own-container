@@ -72,6 +72,12 @@ The container has its own network interface (eth0, 10.200.0.2) and can ping the 
 
 ![Network namespace demo](screenshots/network.png)
 
+### Internet access demo
+
+With NAT and DNS set up, the container can ping public addresses, resolve names such as google.com and download package lists with apk update. A masquerade rule rewrites the container traffic, and the rule and the IP forwarding setting are restored when the container exits.
+
+![Internet access demo](screenshots/nat.png)
+
 ## How it works
 
 ```text
