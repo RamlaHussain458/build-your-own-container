@@ -30,6 +30,9 @@ const (
 
 	layersDir = "containers"    // where each container's writable layer lives
 	envRunDir = "CONTAINER_DIR" // how the parent tells the child which folder to use
+
+	idBase  = 100000 // the host user ID that the container's root (ID 0) is mapped to
+	idRange = 65536  // how many IDs the container gets (0 to 65535 inside)
 )
 
 // natRule disguises the container's outgoing traffic as coming from the host.
@@ -65,14 +68,27 @@ func parent() {
 		exitWith(err)
 	}
 	for _, sub := range []string{"upper", "work", "merged"} {
-		if err := os.MkdirAll(filepath.Join(runDir, sub), 0755); err != nil {
+		dir := filepath.Join(runDir, sub)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			exitWith(err)
+		}
+		// The container's root user (host user 100000) must be able to write here
+		if err := os.Chown(dir, idBase, idBase); err != nil {
 			exitWith(err)
 		}
 	}
 
 	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET,
+		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS |
+			syscall.CLONE_NEWNET | syscall.CLONE_NEWUSER,
+		// ID 0 (root) inside the container is host user 100000, ID 1 is 100001, and so on
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: idBase, Size: idRange}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: idBase, Size: idRange}},
+		// Allow the container to clear the groups it inherits from the host's root user
+		GidMappingsEnableSetgroups: true,
+		// Once the mapping exists, become user 0 (root) inside the new namespace
+		Credential: &syscall.Credential{Uid: 0, Gid: 0},
 	}
 	// Tell the child which folder holds its writable layer
 	cmd.Env = append(os.Environ(), envRunDir+"="+runDir)
@@ -80,20 +96,31 @@ func parent() {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
+	// fail stops the container and cleans up after a setup problem on the host
+	fail := func(message string, err error) {
+		fmt.Println(message, err)
+		cmd.Process.Kill()
+		cmd.Wait()
+		os.Remove(filepath.Join(cgroupRoot, cgroupName))
+		os.RemoveAll(runDir)
+		os.Exit(1)
+	}
+
 	// Start the child without waiting, so we learn its process ID
 	if err := cmd.Start(); err != nil {
 		os.RemoveAll(runDir)
 		exitWith(err)
 	}
 
+	// Put the container in its cgroup. The host does this, because the container's
+	// root is not allowed to write to the host's cgroup files.
+	if err := setupCgroup(cmd.Process.Pid); err != nil {
+		fail("cgroup setup failed:", err)
+	}
+
 	// Connect the container to the host with a virtual network cable
 	if err := setupHostNetwork(cmd.Process.Pid); err != nil {
-		fmt.Println("network setup failed:", err)
-		cmd.Process.Kill()
-		cmd.Wait()
-		os.Remove(filepath.Join(cgroupRoot, cgroupName))
-		os.RemoveAll(runDir)
-		os.Exit(1)
+		fail("network setup failed:", err)
 	}
 
 	// Share the host's internet connection with the container (NAT)
@@ -118,9 +145,8 @@ func parent() {
 
 // child runs inside the new namespaces and sets up the container world.
 func child() {
-	// These must happen BEFORE pivot_root, while /sys/fs/cgroup and the
-	// host's "ip" tool are still visible
-	cgroup()
+	// Wait until the host has added us to the cgroup and sent us the network cable.
+	// This must happen BEFORE pivot_root, while the host's "ip" tool is still visible.
 	setupChildNetwork()
 
 	must(syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""))
@@ -128,12 +154,15 @@ func child() {
 	// Stack the writable layer on top of the read-only rootfs
 	merged := mountOverlay()
 
+	// Also before pivot_root, while the host's /dev is still visible
+	setupDev(merged)
+
 	must(os.MkdirAll(filepath.Join(merged, "oldrootfs"), 0700))
 	must(syscall.PivotRoot(merged, filepath.Join(merged, "oldrootfs")))
 	must(os.Chdir("/"))
 	must(syscall.Sethostname([]byte("mycontainer")))
+	// /proc must be mounted while the old root is still attached (see notes)
 	must(syscall.Mount("proc", "/proc", "proc", 0, ""))
-	setupDev()
 	setupDNS()
 	must(syscall.Unmount("/oldrootfs", syscall.MNT_DETACH))
 	must(os.Remove("/oldrootfs"))
@@ -233,6 +262,34 @@ func disableNAT(oldForward string) {
 	}
 }
 
+// setupCgroup runs on the host. It creates the cgroup, sets the memory and CPU limits,
+// and moves the container's process into it.
+func setupCgroup(pid int) error {
+	// Switch on the memory and cpu controllers for child cgroups (ignore if already on)
+	_ = os.WriteFile(filepath.Join(cgroupRoot, "cgroup.subtree_control"), []byte("+memory"), 0700)
+	_ = os.WriteFile(filepath.Join(cgroupRoot, "cgroup.subtree_control"), []byte("+cpu"), 0700)
+
+	dir := filepath.Join(cgroupRoot, cgroupName)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+
+	// Forbid swap too, so the process cannot dodge the limit (ignore if unsupported)
+	_ = os.WriteFile(filepath.Join(dir, "memory.swap.max"), []byte("0"), 0700)
+
+	settings := []struct{ file, value string }{
+		{"memory.max", strconv.Itoa(memoryLimit)},
+		{"cpu.max", fmt.Sprintf("%d %d", cpuQuota, cpuPeriod)},
+		{"cgroup.procs", strconv.Itoa(pid)}, // moves the process into the cgroup
+	}
+	for _, s := range settings {
+		if err := os.WriteFile(filepath.Join(dir, s.file), []byte(s.value), 0700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // setupHostNetwork runs on the host. It creates the virtual cable (a veth pair),
 // moves one end into the container's network namespace, and configures the other.
 func setupHostNetwork(pid int) error {
@@ -285,52 +342,20 @@ func setupDNS() {
 	must(os.WriteFile("/etc/resolv.conf", []byte("nameserver 1.1.1.1\nnameserver 8.8.8.8\n"), 0644))
 }
 
-// cgroup creates a cgroup (a folder), sets memory and CPU limits, and puts this process in it.
-func cgroup() {
-	// Switch on the memory and cpu controllers for child cgroups (ignore if already on)
-	_ = os.WriteFile(filepath.Join(cgroupRoot, "cgroup.subtree_control"), []byte("+memory"), 0700)
-	_ = os.WriteFile(filepath.Join(cgroupRoot, "cgroup.subtree_control"), []byte("+cpu"), 0700)
+// setupDev creates a minimal /dev inside the new root. A user namespace is not allowed to
+// create device files with mknod, so we bind-mount the host's own device files instead.
+func setupDev(root string) {
+	dev := filepath.Join(root, "dev")
+	must(os.MkdirAll(dev, 0755))
+	must(syscall.Mount("tmpfs", dev, "tmpfs", syscall.MS_NOSUID|syscall.MS_STRICTATIME, "mode=755"))
 
-	dir := filepath.Join(cgroupRoot, cgroupName)
-	must(os.MkdirAll(dir, 0755))
-
-	// The memory limit, in bytes
-	must(os.WriteFile(filepath.Join(dir, "memory.max"), []byte(strconv.Itoa(memoryLimit)), 0700))
-
-	// Forbid swap too, so the process cannot dodge the limit (ignore if unsupported)
-	_ = os.WriteFile(filepath.Join(dir, "memory.swap.max"), []byte("0"), 0700)
-
-	// The CPU limit, written as "<quota> <period>"
-	cpuMax := fmt.Sprintf("%d %d", cpuQuota, cpuPeriod)
-	must(os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(cpuMax), 0700))
-
-	// Writing "0" means "the process doing the writing", so we join the cgroup
-	must(os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte("0"), 0700))
-}
-
-// setupDev mounts an in-memory filesystem on /dev and creates basic device files.
-func setupDev() {
-	must(syscall.Mount("tmpfs", "/dev", "tmpfs", syscall.MS_NOSUID|syscall.MS_STRICTATIME, "mode=755"))
-
-	devices := []struct {
-		name  string
-		major int
-		minor int
-	}{
-		{"null", 1, 3},
-		{"zero", 1, 5},
-		{"random", 1, 8},
-		{"urandom", 1, 9},
-		{"tty", 5, 0},
-	}
-
-	for _, d := range devices {
-		path := "/dev/" + d.name
-		// The device number combines the major and minor numbers
-		dev := d.major<<8 | d.minor
-		must(syscall.Mknod(path, syscall.S_IFCHR|0666, dev))
-		// Make sure anyone can use it (mknod can be affected by umask)
-		must(os.Chmod(path, 0666))
+	for _, name := range []string{"null", "zero", "random", "urandom", "tty"} {
+		target := filepath.Join(dev, name)
+		// A bind mount needs an existing file to attach to, so create an empty one
+		f, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR, 0666)
+		must(err)
+		f.Close()
+		must(syscall.Mount("/dev/"+name, target, "", syscall.MS_BIND, ""))
 	}
 }
 

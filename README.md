@@ -16,6 +16,7 @@ Running one command starts a shell inside a sealed environment where:
 - the shell is **process number 1** and cannot see any host processes (PID namespace)
 - the **filesystem** is Alpine Linux, and the host's files are completely hidden (mount namespace + `pivot_root`)
 - the **filesystem changes are temporary**: the Alpine base is read-only, and each container gets its own writable layer (overlayfs) that is deleted when it exits
+- the **root user is not real root**: user 0 inside the container is mapped to the unprivileged host user 100000 (user namespace)
 - the **memory** is limited to 50 MB (cgroups v2)
 - the **CPU** is limited to 20% of one core (cgroups v2)
 - the **network** is isolated: the container has its own network stack, connected to the host by a virtual cable, and shares the host's internet connection (NAT)
@@ -85,6 +86,12 @@ The Alpine base in `./rootfs` is read-only. Each container gets its own writable
 
 ![Image layers demo](screenshots/layers.png)
 
+### User namespace demo
+
+Root inside the container is not real root. The container sees user 0 and the ID map `0 100000 65536`, but on the host the same processes and files belong to the unprivileged user 100000. A file the container creates as root is owned by user 100000 on the host.
+
+![User namespace demo](screenshots/userns.png)
+
 ## How it works
 
 ```text
@@ -92,17 +99,17 @@ sudo ./container run /bin/sh
         |
         v
   parent()   Re-executes this same program as "child",
-             but inside NEW namespaces (UTS, PID, mount, network).
+             but inside NEW namespaces (UTS, PID, mount, network, user).
         |
         v
   child()    Now running as PID 1 inside those namespaces:
-             1. Join the cgroup (memory and CPU limits)
+             1. Wait until the host has added us to the cgroup (memory and CPU limits)
              2. Set up the network (rename the virtual cable to eth0, give it an address)
              3. Make all mounts private (stop leaks to the host)
-             4. Mount an overlay: read-only ./rootfs plus a fresh writable layer (it becomes the new root)
+             4. Mount an overlay (read-only ./rootfs plus a writable layer) and build a minimal /dev from bind mounts
              5. pivot_root: the overlay becomes "/", old root moves to /oldrootfs
              6. Set the hostname
-             7. Mount /proc, create a minimal /dev and set the DNS servers
+             7. Mount /proc and set the DNS servers
              8. Detach and delete /oldrootfs (the host filesystem disappears)
              9. Run the requested command (/bin/sh)
 ```
@@ -115,6 +122,7 @@ sudo ./container run /bin/sh
 | PID namespace | `CLONE_NEWPID` | The list of process IDs (the container sees itself as PID 1) |
 | Mount namespace | `CLONE_NEWNS` | The mount table, so the container can have its own filesystem |
 | Network namespace | `CLONE_NEWNET` | Network interfaces, IP addresses and routes |
+| User namespace | `CLONE_NEWUSER`, `UidMappings` | User and group IDs: container root (0) is host user 100000 |
 | cgroups v2 | `memory.max`, `cpu.max` | How much memory and CPU the container may use |
 | overlayfs | `mount -t overlay` | Stacks a writable layer on a read-only base, so changes never touch `./rootfs` |
 | `pivot_root` | `syscall.PivotRoot` | Swaps the root filesystem for a new one |
@@ -132,6 +140,7 @@ sudo ./container run /bin/sh
 - A network namespace with a virtual ethernet (veth) pair: the container is 10.200.0.2 and the host side is 10.200.0.1
 - NAT and DNS: the container can reach the internet, and the NAT rule and IP forwarding setting are restored when it exits
 - Image layers: the Alpine root filesystem is a read-only base layer, and an overlayfs (copy-on-write) writable layer is stacked on top for each container and deleted when it exits
+- A user namespace: root inside the container is mapped to the unprivileged host user 100000, so a container escape would not give host root. The host sets up the cgroup, and /dev is built from bind mounts, because a user namespace cannot create device files
 - Basic usage check and clearer error messages
 
 ## Requirements
@@ -142,6 +151,8 @@ sudo ./container run /bin/sh
 - The `ip` command (package `iproute2`, preinstalled on Ubuntu), used to create the virtual network cable
 - `iptables` (install with `sudo apt install iptables` if missing), used to share the host internet connection (NAT)
 - A Linux kernel with overlayfs (included in WSL2 and standard Ubuntu), used for the writable layer
+- A kernel with user namespaces enabled (the default on WSL2 and Ubuntu)
+- Your home folder must let other users pass through it (`chmod o+x ~`), because container root is host user 100000, which has to reach the project folder
 - An Alpine Linux mini root filesystem
 
 ## Setup
@@ -197,7 +208,7 @@ This is a learning project, so many things real container engines do are missing
 
 - **Only memory and CPU are limited.** There are no disk or network limits.
 - **Basic NAT only.** The container reaches the internet through one masquerade rule and public DNS servers (1.1.1.1 and 8.8.8.8). There is no firewall, no port forwarding and no IPv6.
-- **Runs as root.** There is no user namespace, so root inside is root on the host.
+- **Basic user namespace.** Container root is mapped to one fixed host user range (100000 to 165535). All files in rootfs are owned by container root, and there is no separate ID range per container.
 - **No security hardening.** No dropped capabilities, no seccomp filter.
 - **Only one base layer.** The Alpine base is a single read-only layer with one temporary writable layer on top. There is no image format, no layer caching and no way to save a container's changes as a new image.
 
@@ -211,6 +222,8 @@ This is a learning project, so many things real container engines do are missing
 | `rootfs folder not found` | Run `./setup-rootfs.sh` to download the Alpine filesystem, and run the program from the project folder. |
 | `panic: ... invalid argument` or `no such device` when mounting the overlay | Keep the project in the Linux home folder (not under `/mnt/c`), and check `grep overlay /proc/filesystems` lists overlay. |
 | A leftover `containers/` folder after a crash | It only holds discarded writable layers. Delete it with `sudo rm -rf containers`. |
+| `permission denied` when starting, or a panic in `mountOverlay` | The container root is host user 100000, which must be able to reach your project folder. Run `chmod o+x ~`, then check with `sudo -u nobody test -x "$PWD" && echo OK`. |
+| Files in `rootfs` show as `nobody` inside the container | `rootfs` must be owned by user 100000. Run `sudo chown -R 100000:100000 rootfs` (the setup script does this for new downloads). |
 | `exec: "/bin/bash": no such file` | Alpine does not include bash. Use `/bin/sh`. |
 | `ps` shows nothing or errors | `/proc` was not mounted inside the container. |
 | `ip: command not found` or `network setup failed` | Install the tool with `sudo apt install iproute2`. If it still fails, check that nothing else on your machine uses the 10.200.0.0/24 network. |
@@ -229,7 +242,7 @@ This is a learning project, so many things real container engines do are missing
 - [x] CPU limit with cgroups v2
 - [x] Network namespace with a virtual ethernet pair
 - [x] Internet access for the container (NAT and DNS)
-- [ ] User namespace (map container root to an unprivileged host user)
+- [x] User namespace (map container root to an unprivileged host user)
 - [x] Script to download and extract the rootfs automatically
 - [x] Image layers with a copy-on-write filesystem
 

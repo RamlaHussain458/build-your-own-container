@@ -32,6 +32,7 @@ sha256sum -c "${FILE}.sha256"
 echo "Extracting into ./rootfs ..."
 mkdir -p rootfs
 sudo tar -xzf "${FILE}" -C rootfs
+sudo chown -R 100000:100000 rootfs
 
 rm -f "${FILE}" "${FILE}.sha256"
 echo "Done. Now run: sudo ./container run /bin/sh"
